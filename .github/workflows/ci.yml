@@ -1,15 +1,5 @@
 name: Build ICM1000 SpecialID (Rust) từ link Google Drive
 
-# Workspace gồm 3 binary:
-#   - backend/icm-backend(.exe)  : Web server + SpecialID + ROBOCOPY + Appy Reload + WebSocket
-#   - backend/icm-keytool(.exe)  : CLI tạo/ký/kiểm tra chứng chỉ server key Security V5
-#   - gateway/icm-gateway(.exe)  : LAN reverse proxy (6 route whitelist, 16 KB cap, TLS pin)
-#
-# Lưu ý: .env, gateway/.env, TLS cert/key và các file JSON dữ liệu được đọc lúc runtime
-# (đặt cạnh binary sau khi tải artifact về), KHÔNG nhúng cứng vào exe nên không cần tạo Secrets.
-# Giao diện HTML được nhúng sẵn vào icm-backend bằng include_str!().
-# JS trong index.html và enrollments.html có thể obfuscate trước khi build (login.html gốc đã obfuscate sẵn nên bỏ qua).
-
 on:
   workflow_dispatch:
     inputs:
@@ -31,6 +21,11 @@ on:
         required: true
         type: boolean
         default: true
+      hide_console:
+        description: "Ẩn cửa sổ console khi chạy trên Windows (ghi log ra file .log, kèm stop_*.bat)"
+        required: true
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -77,7 +72,7 @@ jobs:
             sleep 10
           done
           if [ "$ok" != "1" ]; then
-            echo "::error::Không tải được từ Google Drive. Kiểm tra: (1) link đã chia sẻ 'Bất kỳ ai có đường liên kết' chưa, (2) nếu báo 'Too many users' thì thử lại sau ít phút, (3) dán đúng link file .zip hoặc thư mục."
+            echo "::error::Không tải được từ Google Drive."
             exit 1
           fi
           ls -la _dl
@@ -103,14 +98,12 @@ jobs:
             CARGO=$(find _src -name Cargo.toml -not -path '*/target/*' | awk '{ print length($0) " " $0 }' | sort -n | head -1 | cut -d' ' -f2- || true)
           fi
           if [ -z "$CARGO" ]; then
-            echo "::error::Không thấy Cargo.toml trong source đã giải nén. Nội dung:"
-            find _src -maxdepth 3 | head -60
+            echo "::error::Không thấy Cargo.toml trong source đã giải nén."
             exit 1
           fi
           DIR=$(dirname "$CARGO")
           echo "Thư mục workspace: $DIR"
           echo "dir=$DIR" >> "$GITHUB_OUTPUT"
-          ls -la "$DIR"
 
       - name: Cài Node.js (để obfuscate JS)
         if: ${{ inputs.obfuscate_js }}
@@ -130,14 +123,12 @@ jobs:
           cat > _obfuscate_inline_js.py <<'PYEOF'
           import pathlib, platform, re, subprocess, sys
 
-          # Bỏ qua login.html vì bản gốc đã được RC4-obfuscate sẵn
           TARGETS = [
               "crates/icm-backend/templates/index.html",
               "crates/icm-backend/templates/enrollments.html",
           ]
           existing = [t for t in TARGETS if pathlib.Path(t).is_file()]
           if not existing:
-              print("Khong tim thay template HTML de obfuscate, bo qua.")
               sys.exit(0)
 
           IS_WINDOWS = platform.system() == "Windows"
@@ -180,20 +171,16 @@ jobs:
                   r = subprocess.run(cmd, capture_output=True, text=True)
                   if r.returncode != 0 or not tmp_out.is_file():
                       print(f"::warning::Obfuscate block #{idx} that bai, giu nguyen goc.")
-                      print(r.stderr[-1500:])
                       return None
                   obf = tmp_out.read_text(encoding="utf-8")
-                  # Đảm bảo toàn bộ placeholder server-side (__IS_CONFIG_ADMIN__, __ICM_ADMIN_CSRF_RUNTIME__...) còn nguyên
                   missing = [ph for ph in expected_phs if ph not in obf]
                   if missing:
                       print(f"::warning::Mat placeholder {missing} o block #{idx}, giu nguyen goc.")
                       return None
-                  # Kiểm tra cú pháp JS sau khi obfuscate
                   tmp_chk.write_text(PH_RE.sub("true", obf), encoding="utf-8")
                   chk = subprocess.run(["node", "--check", str(tmp_chk)], capture_output=True, text=True)
                   if chk.returncode != 0:
                       print(f"::warning::node --check loi sau obfuscate block #{idx}, giu nguyen goc.")
-                      print(chk.stderr[-1000:])
                       return None
                   return obf
               finally:
@@ -204,8 +191,6 @@ jobs:
           for rel in existing:
               p = pathlib.Path(rel)
               html = p.read_text(encoding="utf-8")
-              changed = [0]
-
               def repl(m):
                   open_tag, code, close_tag = m.group(1), m.group(2), m.group(3)
                   if not code.strip():
@@ -214,13 +199,8 @@ jobs:
                   if obf is None:
                       return m.group(0)
                   total[0] += 1
-                  changed[0] += 1
                   return open_tag + "\n" + obf + "\n" + close_tag
-
-              new_html = SCRIPT_RE.sub(repl, html)
-              p.write_text(new_html, encoding="utf-8")
-              print(f"Da obfuscate {changed[0]} khoi <script> trong {rel}")
-
+              p.write_text(SCRIPT_RE.sub(repl, html), encoding="utf-8")
           print(f"Tong so khoi JS da obfuscate: {total[0]}")
           PYEOF
 
@@ -244,24 +224,37 @@ jobs:
         with:
           workspaces: "${{ steps.locate.outputs.dir }} -> target"
 
-      - name: Build release toàn bộ workspace (backend + gateway + keytool)
+      - name: Build release toàn bộ workspace
         shell: bash
         working-directory: ${{ steps.locate.outputs.dir }}
+        env:
+          HIDE_CONSOLE: ${{ inputs.hide_console }}
         run: |
           set -euo pipefail
           rustc --version
           cargo --version
-          cargo build --release --workspace
+          if [ "$RUNNER_OS" = "Windows" ] && [ "$HIDE_CONSOLE" = "true" ]; then
+            echo "== Build Windows che do AN CONSOLE (hide-console) =="
+            cargo build --release -p icm-backend --features hide-console
+            cargo build --release -p icm-gateway --features hide-console
+            cargo build --release -p icm-keytool
+          else
+            cargo build --release --workspace
+          fi
 
       - name: Đóng gói artifact (tách riêng backend/ và gateway/)
         id: pack
         shell: bash
         working-directory: ${{ steps.locate.outputs.dir }}
+        env:
+          HIDE_CONSOLE: ${{ inputs.hide_console }}
         run: |
           set -euo pipefail
           EXT=""
           if [ "$RUNNER_OS" = "Windows" ]; then EXT=".exe"; fi
-          PKG="icm1000-specialid-${RUNNER_OS}"
+          SUFFIX=""
+          if [ "$RUNNER_OS" = "Windows" ] && [ "$HIDE_CONSOLE" = "true" ]; then SUFFIX="-noconsole"; fi
+          PKG="icm1000-specialid-${RUNNER_OS}${SUFFIX}"
           OUT="$GITHUB_WORKSPACE/dist/$PKG"
           rm -rf "$GITHUB_WORKSPACE/dist"
           mkdir -p "$OUT/backend/uploads" "$OUT/gateway"
@@ -277,7 +270,42 @@ jobs:
           if [ -f Cargo.lock ]; then cp Cargo.lock "$OUT/Cargo.lock.buildok"; fi
 
           if [ "$RUNNER_OS" = "Windows" ]; then
-            cat > "$OUT/backend/start_backend.bat" <<'EOF'
+            if [ "$HIDE_CONSOLE" = "true" ]; then
+              cat > "$OUT/backend/start_backend.bat" <<'EOF'
+          @echo off
+          cd /d "%~dp0"
+          if not exist ".env" (
+            echo [LOI] Chua co file .env! Copy .env, users.json, robocopy_*.json, robocopy_groups\, special_reload_*.json va cert TLS cu vao thu muc nay.
+            pause
+            exit /b 1
+          )
+          start "" "icm-backend.exe"
+          EOF
+
+              cat > "$OUT/backend/stop_backend.bat" <<'EOF'
+          @echo off
+          taskkill /F /IM icm-backend.exe
+          pause
+          EOF
+
+              cat > "$OUT/gateway/start_gateway.bat" <<'EOF'
+          @echo off
+          cd /d "%~dp0"
+          if not exist ".env" (
+            echo [LOI] Chua co file .env! Copy gateway\.env va icm1000_tls_ca.crt cu vao thu muc nay.
+            pause
+            exit /b 1
+          )
+          start "" "icm-gateway.exe"
+          EOF
+
+              cat > "$OUT/gateway/stop_gateway.bat" <<'EOF'
+          @echo off
+          taskkill /F /IM icm-gateway.exe
+          pause
+          EOF
+            else
+              cat > "$OUT/backend/start_backend.bat" <<'EOF'
           @echo off
           chcp 65001 >nul
           cd /d "%~dp0"
@@ -290,7 +318,7 @@ jobs:
           pause
           EOF
 
-            cat > "$OUT/gateway/start_gateway.bat" <<'EOF'
+              cat > "$OUT/gateway/start_gateway.bat" <<'EOF'
           @echo off
           chcp 65001 >nul
           cd /d "%~dp0"
@@ -302,6 +330,7 @@ jobs:
           icm-gateway.exe
           pause
           EOF
+            fi
           else
             cat > "$OUT/backend/start_backend.sh" <<'EOF'
           #!/usr/bin/env bash
@@ -331,14 +360,9 @@ jobs:
           echo "name=$PKG" >> "$GITHUB_OUTPUT"
           {
             echo "### Build xong: \`$PKG\`"
-            echo "- \`backend/icm-backend${EXT}\` (Web UI + SpecialID + ROBOCOPY + Reload)"
-            echo "- \`backend/icm-keytool${EXT}\` (CLI tạo/ký server key Security V5)"
-            echo "- \`gateway/icm-gateway${EXT}\` (LAN proxy)"
-            echo "- Obfuscate JS: \`${{ inputs.obfuscate_js }}\`"
-            echo "- Copy \`.env\`, file JSON cũ, cert TLS (và \`static/background.jpg\` nếu có) vào cạnh binary trước khi chạy."
+            echo "- \`backend/icm-backend${EXT}\` | \`backend/icm-keytool${EXT}\` | \`gateway/icm-gateway${EXT}\`"
+            echo "- Obfuscate JS: \`${{ inputs.obfuscate_js }}\` | Hide console: \`${{ inputs.hide_console }}\`"
           } >> "$GITHUB_STEP_SUMMARY"
-
-          ls -la "$OUT" "$OUT/backend" "$OUT/gateway"
 
       - name: Tải file đã build lên (Artifacts)
         uses: actions/upload-artifact@v4
