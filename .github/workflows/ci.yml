@@ -1,163 +1,349 @@
-name: CI
+name: Build ICM1000 SpecialID (Rust) từ link Google Drive
+
+# Workspace gồm 3 binary:
+#   - backend/icm-backend(.exe)  : Web server + SpecialID + ROBOCOPY + Appy Reload + WebSocket
+#   - backend/icm-keytool(.exe)  : CLI tạo/ký/kiểm tra chứng chỉ server key Security V5
+#   - gateway/icm-gateway(.exe)  : LAN reverse proxy (6 route whitelist, 16 KB cap, TLS pin)
+#
+# Lưu ý: .env, gateway/.env, TLS cert/key và các file JSON dữ liệu được đọc lúc runtime
+# (đặt cạnh binary sau khi tải artifact về), KHÔNG nhúng cứng vào exe nên không cần tạo Secrets.
+# Giao diện HTML được nhúng sẵn vào icm-backend bằng include_str!().
+# JS trong index.html và enrollments.html có thể obfuscate trước khi build (login.html gốc đã obfuscate sẵn nên bỏ qua).
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
+  workflow_dispatch:
+    inputs:
+      drive_url:
+        description: "Link Google Drive tới file .zip (hoặc thư mục) chứa source icm1000-rust. Chia sẻ: 'Bất kỳ ai có đường liên kết'"
+        required: true
+        type: string
+      target:
+        description: "Build cho hệ điều hành nào"
+        required: true
+        type: choice
+        default: windows
+        options:
+          - windows
+          - linux
+          - both
+      obfuscate_js:
+        description: "Obfuscate JS trong index.html & enrollments.html trước khi nhúng vào exe"
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
 
 jobs:
-  server:
-    name: Server (${{ matrix.os }})
+  build:
+    name: Build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
-    defaults:
-      run:
-        shell: pwsh
+        os: ${{ fromJSON(inputs.target == 'both' && '["windows-latest","ubuntu-latest"]' || (inputs.target == 'linux' && '["ubuntu-latest"]' || '["windows-latest"]')) }}
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Cài Python (tải Google Drive và xử lý HTML)
+        uses: actions/setup-python@v5
         with:
-          node-version: 20
-          cache: npm
-          cache-dependency-path: server/package-lock.json
-      - name: Install server dependencies
-        run: npm ci
-        working-directory: server
-      - name: Guard source and check syntax
-        working-directory: server
+          python-version: "3.12"
+
+      - name: Tải source từ Google Drive
+        shell: bash
+        env:
+          DRIVE_URL: ${{ inputs.drive_url }}
         run: |
-          node -e "const b=require('fs').readFileSync('server.mjs');const n=[...b].filter(x=>x===0).length;if(n)throw new Error('server.mjs contains '+n+' NUL byte(s)')"
-          node --check server.mjs
-          node --check context-memory.mjs
-          node --check context-memory.test.mjs
-          node --check test-agent.mjs
-          node --check test-security.mjs
-          node --check security-test.mjs
-          node --check test-pro.mjs
-          node --check test-hardening.mjs
-          node --check ../evals/run.mjs
-          node --check ../scripts/local-coding-agent.mjs
-          node --check ../scripts/network-doctor.mjs
-          node --check ../scripts/release-public-gate.mjs
-          node ../scripts/release-public-gate.mjs
-          npm run test:context
-          node --test ../scripts/network-doctor.test.mjs
-          node --check ../scripts/validate-skills.mjs
-          node ../scripts/local-coding-agent.mjs --help
-          node ../scripts/network-doctor.mjs --help
-          node ../scripts/validate-skills.mjs
-          node ../scripts/local-coding-agent.mjs skills validate
-      - name: Parse PowerShell launchers
-        run: |
-          [void][scriptblock]::Create((Get-Content -Raw ../install.ps1))
-          [void][scriptblock]::Create((Get-Content -Raw ../scripts/start-tunnel.ps1))
-        working-directory: server
-      - name: Parse Bash launchers
-        if: runner.os != 'Windows'
+          set -euo pipefail
+          python -m pip install --quiet --upgrade gdown
+          rm -rf _dl && mkdir -p _dl
+          FILE_ID=""
+          if [[ "$DRIVE_URL" =~ /d/([A-Za-z0-9_-]+) ]]; then FILE_ID="${BASH_REMATCH[1]}"; fi
+          if [ -z "$FILE_ID" ] && [[ "$DRIVE_URL" =~ [?\&]id=([A-Za-z0-9_-]+) ]]; then FILE_ID="${BASH_REMATCH[1]}"; fi
+          ok=0
+          for attempt in 1 2 3; do
+            echo "== Lần tải $attempt =="
+            if [[ "$DRIVE_URL" == *"/folders/"* ]]; then
+              gdown --folder "$DRIVE_URL" -O _dl && ok=1 && break
+            elif [ -n "$FILE_ID" ]; then
+              echo "File ID: $FILE_ID"
+              gdown --fuzzy "https://drive.google.com/uc?id=${FILE_ID}" -O _dl/source.zip && ok=1 && break
+            else
+              echo "::error::Không đọc được ID file từ link. Dán link dạng https://drive.google.com/file/d/<ID>/view"
+              exit 1
+            fi
+            sleep 10
+          done
+          if [ "$ok" != "1" ]; then
+            echo "::error::Không tải được từ Google Drive. Kiểm tra: (1) link đã chia sẻ 'Bất kỳ ai có đường liên kết' chưa, (2) nếu báo 'Too many users' thì thử lại sau ít phút, (3) dán đúng link file .zip hoặc thư mục."
+            exit 1
+          fi
+          ls -la _dl
+
+      - name: Giải nén và tìm Cargo.toml workspace
+        id: locate
         shell: bash
         run: |
-          bash -n install.sh
-          bash -n scripts/start-tunnel.sh
-          bash -n scripts/lca
-      - name: Run MCP and runtime-security tests
-        working-directory: server
+          set -euo pipefail
+          rm -rf _src && mkdir -p _src
+          shopt -s nullglob
+          zips=(_dl/*.zip)
+          if (( ${#zips[@]} )); then
+            for z in "${zips[@]}"; do
+              python -m zipfile -t "$z" >/dev/null
+              python -m zipfile -e "$z" _src
+            done
+          else
+            cp -r _dl/. _src/
+          fi
+          CARGO=$(find _src -name Cargo.toml -not -path '*/target/*' -exec grep -l '^\[workspace\]' {} + | awk '{ print length($0) " " $0 }' | sort -n | head -1 | cut -d' ' -f2- || true)
+          if [ -z "$CARGO" ]; then
+            CARGO=$(find _src -name Cargo.toml -not -path '*/target/*' | awk '{ print length($0) " " $0 }' | sort -n | head -1 | cut -d' ' -f2- || true)
+          fi
+          if [ -z "$CARGO" ]; then
+            echo "::error::Không thấy Cargo.toml trong source đã giải nén. Nội dung:"
+            find _src -maxdepth 3 | head -60
+            exit 1
+          fi
+          DIR=$(dirname "$CARGO")
+          echo "Thư mục workspace: $DIR"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+          ls -la "$DIR"
+
+      - name: Cài Node.js (để obfuscate JS)
+        if: ${{ inputs.obfuscate_js }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Obfuscate JS trong index.html & enrollments.html trước khi nhúng
+        if: ${{ inputs.obfuscate_js }}
+        shell: bash
+        working-directory: ${{ steps.locate.outputs.dir }}
         run: |
-          $port = 18987
-          $ws = Join-Path ([System.IO.Path]::GetTempPath()) ("lca-ci-" + [guid]::NewGuid().ToString("N"))
-          New-Item -ItemType Directory -Force -Path $ws | Out-Null
-          $env:PORT = "$port"
-          $env:AGENT_WORKSPACE = $ws
-          $env:AGENT_MODE = "safe"
-          $env:AGENT_POLICY = "full"
-          $env:AGENT_EXTRA_ROOTS_JSON = "[]"
-          $env:DASHBOARD_PORT = "0"
-          $env:TEST_ENDPOINT = "http://127.0.0.1:$port/mcp"
-          $out = Join-Path $PWD "ci-server.out.log"
-          $err = Join-Path $PWD "ci-server.err.log"
-          $server = Start-Process -FilePath "node" -ArgumentList "server.mjs" -WorkingDirectory $PWD -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
-          try {
-            $ready = $false
-            for ($i = 0; $i -lt 40; $i++) {
-              try {
-                Invoke-WebRequest -Uri "http://127.0.0.1:$port/healthz" -UseBasicParsing -TimeoutSec 2 | Out-Null
-                $ready = $true
-                break
-              } catch {
-                Start-Sleep -Milliseconds 500
-              }
-            }
-            if (-not $ready) {
-              Get-Content $out -ErrorAction SilentlyContinue
-              Get-Content $err -ErrorAction SilentlyContinue
-              throw "server did not become healthy"
-            }
-            npm run test:agent
-            npm run test:context
-            npm run test:pro
-            npm run test:security
-            npm run test:hardening
-          } finally {
-            Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
-            Remove-Item -LiteralPath $ws -Recurse -Force -ErrorAction SilentlyContinue
-          }
+          set -euo pipefail
+          rm -rf _obf_tools && mkdir -p _obf_tools
+          npm --prefix _obf_tools install --no-save javascript-obfuscator@4
 
-  security-baseline:
-    name: Security baseline
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
-          cache-dependency-path: server/package-lock.json
-      - run: npm ci
-        working-directory: server
-      - name: Run baseline security suite
-        working-directory: server
-        env:
-          PORT: "8799"
-          DASHBOARD_PORT: "0"
-          AGENT_MODE: safe
-          AGENT_POLICY: full
+          cat > _obfuscate_inline_js.py <<'PYEOF'
+          import pathlib, platform, re, subprocess, sys
+
+          # Bỏ qua login.html vì bản gốc đã được RC4-obfuscate sẵn
+          TARGETS = [
+              "crates/icm-backend/templates/index.html",
+              "crates/icm-backend/templates/enrollments.html",
+          ]
+          existing = [t for t in TARGETS if pathlib.Path(t).is_file()]
+          if not existing:
+              print("Khong tim thay template HTML de obfuscate, bo qua.")
+              sys.exit(0)
+
+          IS_WINDOWS = platform.system() == "Windows"
+          BIN_DIR = pathlib.Path("_obf_tools") / "node_modules" / ".bin"
+          OBF_BIN = str((BIN_DIR / ("javascript-obfuscator.cmd" if IS_WINDOWS else "javascript-obfuscator")).resolve())
+
+          OBF_ARGS = [
+              "--compact", "true",
+              "--control-flow-flattening", "true",
+              "--control-flow-flattening-threshold", "0.75",
+              "--dead-code-injection", "true",
+              "--dead-code-injection-threshold", "0.3",
+              "--string-array", "true",
+              "--string-array-encoding", "rc4",
+              "--string-array-threshold", "0.8",
+              "--split-strings", "true",
+              "--split-strings-chunk-length", "8",
+              "--transform-object-keys", "true",
+              "--numbers-to-expressions", "true",
+              "--simplify", "true",
+              "--identifier-names-generator", "hexadecimal",
+              "--rename-globals", "false",
+              "--reserved-names", "^__[A-Z0-9_]+__$",
+              "--self-defending", "false",
+              "--debug-protection", "false",
+          ]
+
+          PH_RE = re.compile(r'__[A-Z0-9_]+__')
+          SCRIPT_RE = re.compile(r'(<script(?![^>]*\bsrc=)[^>]*>)(.*?)(</script>)', re.DOTALL | re.IGNORECASE)
+
+          def obfuscate_code(code: str, idx: int):
+              expected_phs = sorted(set(PH_RE.findall(code)))
+              tmp_in = pathlib.Path(f"_obf_in_{idx}.js")
+              tmp_out = pathlib.Path(f"_obf_out_{idx}.js")
+              tmp_chk = pathlib.Path(f"_obf_chk_{idx}.js")
+              try:
+                  tmp_in.write_text(code, encoding="utf-8")
+                  args = [str(tmp_in), "--output", str(tmp_out)] + OBF_ARGS
+                  cmd = (["cmd", "/c", OBF_BIN] if IS_WINDOWS else [OBF_BIN]) + args
+                  r = subprocess.run(cmd, capture_output=True, text=True)
+                  if r.returncode != 0 or not tmp_out.is_file():
+                      print(f"::warning::Obfuscate block #{idx} that bai, giu nguyen goc.")
+                      print(r.stderr[-1500:])
+                      return None
+                  obf = tmp_out.read_text(encoding="utf-8")
+                  # Đảm bảo toàn bộ placeholder server-side (__IS_CONFIG_ADMIN__, __ICM_ADMIN_CSRF_RUNTIME__...) còn nguyên
+                  missing = [ph for ph in expected_phs if ph not in obf]
+                  if missing:
+                      print(f"::warning::Mat placeholder {missing} o block #{idx}, giu nguyen goc.")
+                      return None
+                  # Kiểm tra cú pháp JS sau khi obfuscate
+                  tmp_chk.write_text(PH_RE.sub("true", obf), encoding="utf-8")
+                  chk = subprocess.run(["node", "--check", str(tmp_chk)], capture_output=True, text=True)
+                  if chk.returncode != 0:
+                      print(f"::warning::node --check loi sau obfuscate block #{idx}, giu nguyen goc.")
+                      print(chk.stderr[-1000:])
+                      return None
+                  return obf
+              finally:
+                  for f in (tmp_in, tmp_out, tmp_chk):
+                      f.unlink(missing_ok=True)
+
+          total = [0]
+          for rel in existing:
+              p = pathlib.Path(rel)
+              html = p.read_text(encoding="utf-8")
+              changed = [0]
+
+              def repl(m):
+                  open_tag, code, close_tag = m.group(1), m.group(2), m.group(3)
+                  if not code.strip():
+                      return m.group(0)
+                  obf = obfuscate_code(code, total[0])
+                  if obf is None:
+                      return m.group(0)
+                  total[0] += 1
+                  changed[0] += 1
+                  return open_tag + "\n" + obf + "\n" + close_tag
+
+              new_html = SCRIPT_RE.sub(repl, html)
+              p.write_text(new_html, encoding="utf-8")
+              print(f"Da obfuscate {changed[0]} khoi <script> trong {rel}")
+
+          print(f"Tong so khoi JS da obfuscate: {total[0]}")
+          PYEOF
+
+          python _obfuscate_inline_js.py
+          rm -rf _obfuscate_inline_js.py _obf_tools
+
+      - name: Cài Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Tạo Cargo.lock (nếu source chưa có) để tối ưu cache
+        shell: bash
+        working-directory: ${{ steps.locate.outputs.dir }}
         run: |
-          WORKSPACE="$(mktemp -d)"
-          AGENT_WORKSPACE="$WORKSPACE" node server.mjs > sec.log 2>&1 &
-          SERVER_PID=$!
-          trap 'kill "$SERVER_PID" 2>/dev/null || true; rm -rf "$WORKSPACE"' EXIT
-          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:8799/healthz >/dev/null && break; sleep 1; done
-          TEST_ENDPOINT=http://127.0.0.1:8799/mcp AUDIT_LOG=data/audit.log npm run test:security:baseline
+          set -euo pipefail
+          if [ ! -f Cargo.lock ]; then
+            cargo generate-lockfile
+          fi
 
-  eval:
-    name: Eval suite
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Cache thư viện Rust
+        uses: Swatinem/rust-cache@v2
         with:
-          node-version: 20
-          cache: npm
-          cache-dependency-path: server/package-lock.json
-      - run: npm ci
-        working-directory: server
-      - run: npm run eval
-        working-directory: server
+          workspaces: "${{ steps.locate.outputs.dir }} -> target"
 
-  tray-windows:
-    name: Tray app (Windows)
-    runs-on: windows-latest
-    defaults:
-      run:
-        shell: pwsh
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - name: Build release toàn bộ workspace (backend + gateway + keytool)
+        shell: bash
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo --version
+          cargo build --release --workspace
+
+      - name: Đóng gói artifact (tách riêng backend/ và gateway/)
+        id: pack
+        shell: bash
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          set -euo pipefail
+          EXT=""
+          if [ "$RUNNER_OS" = "Windows" ]; then EXT=".exe"; fi
+          PKG="icm1000-specialid-${RUNNER_OS}"
+          OUT="$GITHUB_WORKSPACE/dist/$PKG"
+          rm -rf "$GITHUB_WORKSPACE/dist"
+          mkdir -p "$OUT/backend/uploads" "$OUT/gateway"
+
+          cp "target/release/icm-backend${EXT}" "$OUT/backend/"
+          cp "target/release/icm-keytool${EXT}" "$OUT/backend/"
+          cp "target/release/icm-gateway${EXT}" "$OUT/gateway/"
+
+          if [ -d static ]; then cp -r static "$OUT/backend/static"; fi
+          if [ -f .env.example ]; then cp .env.example "$OUT/backend/.env.example"; fi
+          if [ -f gateway/.env.example ]; then cp gateway/.env.example "$OUT/gateway/.env.example"; fi
+          if [ -f README.md ]; then cp README.md "$OUT/README.md"; fi
+          if [ -f Cargo.lock ]; then cp Cargo.lock "$OUT/Cargo.lock.buildok"; fi
+
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cat > "$OUT/backend/start_backend.bat" <<'EOF'
+          @echo off
+          chcp 65001 >nul
+          cd /d "%~dp0"
+          if not exist ".env" (
+            echo [LOI] Chua co file .env! Copy .env, users.json, robocopy_*.json, robocopy_groups\, special_reload_*.json va cert TLS cu vao thu muc nay.
+            pause
+            exit /b 1
+          )
+          icm-backend.exe
+          pause
+          EOF
+
+            cat > "$OUT/gateway/start_gateway.bat" <<'EOF'
+          @echo off
+          chcp 65001 >nul
+          cd /d "%~dp0"
+          if not exist ".env" (
+            echo [LOI] Chua co file .env! Copy gateway\.env va icm1000_tls_ca.crt cu vao thu muc nay.
+            pause
+            exit /b 1
+          )
+          icm-gateway.exe
+          pause
+          EOF
+          else
+            cat > "$OUT/backend/start_backend.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd "$(dirname "$0")"
+          if [ ! -f ".env" ]; then
+            echo "[LOI] Chua co file .env! Copy .env, JSON du lieu va cert TLS cu vao thu muc nay."
+            exit 1
+          fi
+          exec ./icm-backend
+          EOF
+
+            cat > "$OUT/gateway/start_gateway.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd "$(dirname "$0")"
+          if [ ! -f ".env" ]; then
+            echo "[LOI] Chua co file .env! Copy gateway\.env va icm1000_tls_ca.crt cu vao thu muc nay."
+            exit 1
+          fi
+          exec ./icm-gateway
+          EOF
+            chmod +x "$OUT/backend/start_backend.sh" "$OUT/backend/icm-backend" "$OUT/backend/icm-keytool" \
+                     "$OUT/gateway/start_gateway.sh" "$OUT/gateway/icm-gateway"
+          fi
+
+          echo "name=$PKG" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Build xong: \`$PKG\`"
+            echo "- \`backend/icm-backend${EXT}\` (Web UI + SpecialID + ROBOCOPY + Reload)"
+            echo "- \`backend/icm-keytool${EXT}\` (CLI tạo/ký server key Security V5)"
+            echo "- \`gateway/icm-gateway${EXT}\` (LAN proxy)"
+            echo "- Obfuscate JS: \`${{ inputs.obfuscate_js }}\`"
+            echo "- Copy \`.env\`, file JSON cũ, cert TLS (và \`static/background.jpg\` nếu có) vào cạnh binary trước khi chạy."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          ls -la "$OUT" "$OUT/backend" "$OUT/gateway"
+
+      - name: Tải file đã build lên (Artifacts)
+        uses: actions/upload-artifact@v4
         with:
-          dotnet-version: 10.0.x
-      - name: Publish tray app
-        run: powershell -ExecutionPolicy Bypass -File build.ps1
-        working-directory: tray-app
+          name: ${{ steps.pack.outputs.name }}
+          path: dist/${{ steps.pack.outputs.name }}
+          retention-days: 30
+          if-no-files-found: error
