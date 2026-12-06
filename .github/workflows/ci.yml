@@ -69,7 +69,7 @@ jobs:
               gdown --folder "$DRIVE_URL" -O _dl && ok=1 && break
             elif [ -n "$FILE_ID" ]; then
               echo "File ID: $FILE_ID"
-              gdown --fuzzy "https://drive.google.com/uc?id=${FILE_ID}" -O _dl/source.zip && ok=1 && break
+              gdown "https://drive.google.com/uc?id=${FILE_ID}" -O _dl/source.zip && ok=1 && break
             else
               echo "::error::Không đọc được ID file từ link. Dán link dạng https://drive.google.com/file/d/<ID>/view"
               exit 1
